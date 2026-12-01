@@ -1,19 +1,21 @@
 from sqlalchemy import and_, or_, select
 
-from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status
+from src.constants import Action, Basis, LEASE_MS, MAX_ATTEMPTS, Status
 from src.database import engine
 from src.encoding import checksum, new_id, now_ms
-from src.models import inputs, results, runs
+from src.models import handoffs, inputs, results, runs
 from src.repositories.audit import record
 
 
 public = [column for column in runs.c if column.name not in {"claim", "lease_at_ms"}]
 
 
-def enqueue(batch_id: str, actor: str):
+def enqueue(batch_id: str, actor: str, *, rerun_of: str | None = None, recheck_of: str | None = None,
+            target_limits_seq: int | None = None):
     row = {
         "id": new_id(), "input_id": batch_id, "actor": actor,
         "status": Status.QUEUED, "attempts": 0, "created_at_ms": now_ms(),
+        "rerun_of": rerun_of, "recheck_of": recheck_of, "target_limits_seq": target_limits_seq,
     }
     with engine.begin() as connection:
         connection.execute(runs.insert().values(**row))
@@ -43,14 +45,23 @@ def claim_next():
         connection.execute(runs.update().where(runs.c.id == row["id"]).values(
             status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim, lease_at_ms=now + LEASE_MS,
         ))
-        payload = connection.execute(select(inputs.c.payload).where(inputs.c.id == row["input_id"])).scalar_one()
-        return row["id"], claim, row["actor"], payload
+        batch = connection.execute(
+            select(inputs.c.payload, inputs.c.kind, inputs.c.pinned_limits_seq)
+            .where(inputs.c.id == row["input_id"])
+        ).mappings().one()
+        return {**row, **batch}, claim, batch["payload"]
 
 
-def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bool:
+def finish(run: dict, claim: str, evidence=None, error=None) -> bool:
+    """Complete a run and, on success, file its handoff record.
+
+    A succeeded order produces one original handoff.  Replays (``rerun_of``)
+    add nothing, rechecks add their own result basis.  Filing is idempotent so
+    a replayed run never inserts a second handoff.
+    """
     with engine.begin() as connection:
         statement = runs.update().where(
-            runs.c.id == run_id, runs.c.claim == claim, runs.c.status == Status.RUNNING,
+            runs.c.id == run["id"], runs.c.claim == claim, runs.c.status == Status.RUNNING,
         ).values(
             status=Status.FAILED if error else Status.SUCCEEDED, finished_at_ms=now_ms(),
             claim=None, lease_at_ms=None, error=error,
@@ -59,9 +70,26 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
             return False
         if error is None:
             connection.execute(results.insert().values(
-                run_id=run_id, checksum=checksum(evidence), evidence=evidence,
+                run_id=run["id"], checksum=checksum(evidence), evidence=evidence,
             ))
-        record(connection, actor, Action.COMPLETE, run_id)
+            if run["recheck_of"] is None:
+                # original order, including replays: the handoff already on file wins
+                if connection.execute(
+                    select(handoffs.c.id).where(
+                        handoffs.c.input_id == run["input_id"], handoffs.c.basis == Basis.ORIGINAL,
+                    )
+                ).first() is None:
+                    connection.execute(handoffs.insert().values(
+                        id=new_id(), input_id=run["input_id"], run_id=run["id"],
+                        basis=Basis.ORIGINAL, created_at_ms=now_ms(),
+                    ))
+            else:
+                # A recheck produces its own result and its own handoff.
+                connection.execute(handoffs.insert().values(
+                    id=new_id(), input_id=run["input_id"], run_id=run["id"],
+                    basis=Basis.RECHECK, created_at_ms=now_ms(),
+                ))
+        record(connection, run["actor"], Action.COMPLETE, run["id"])
         return True
 
 

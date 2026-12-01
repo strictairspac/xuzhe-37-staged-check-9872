@@ -18,6 +18,14 @@ class Action(StrEnum):
     NEW_INPUT = "input.created"
     QUEUE = "run.queued"
     COMPLETE = "run.finished"
+    PUBLISH = "limits.published"
+
+
+class Basis(StrEnum):
+    """What an evidence handoff represents."""
+
+    ORIGINAL = "original"
+    RECHECK = "recheck"
 
 
 WRITERS = frozenset({Role.ADMIN, Role.OPERATOR})
